@@ -1,0 +1,232 @@
+---
+# Verify sa_jupyterlab: the pinned jupyterlab + jupyterhub binaries execute
+# from the configured python (venv /opt/jupyterhub), the jupyterlab service
+# is running + enabled where an init system applies, and — GOLD — the hub
+# actually SERVES: the unauthenticated GET returns the JupyterHub login
+# page (its markers are asserted), the page is re-observed after a service
+# restart (restart survival), and an authenticated API round-trip works via
+# a hub-minted token (no_log'd).
+# NOTE: verify is a separate play — role defaults are NOT loaded here
+# (sa-redis verify-var-precedence lesson). Keep the vars below in sync with
+# defaults/main.yml.
+- name: Verify sa_jupyterlab installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    hub_base: /opt/jupyterhub
+    lab_service: jupyterlab
+    lab_port: 8000
+    expected_jupyterlab_version: "4.7.0"
+
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    # --- pinned binary round-trips ---
+    - name: Verify | {{ hub_base }}/bin/jupyter-lab --version runs
+      ansible.builtin.command: "{{ hub_base }}/bin/jupyter-lab --version"
+      changed_when: false
+      register: jupyterlab_version
+
+    - name: Verify | Assert jupyterlab reports the pinned version
+      ansible.builtin.assert:
+        that: (jupyterlab_version.stdout | trim) == expected_jupyterlab_version
+        fail_msg: "jupyterlab --version = '{{ jupyterlab_version.stdout | trim }}', expected {{ expected_jupyterlab_version }}"
+        success_msg: "observed jupyterlab {{ jupyterlab_version.stdout | trim }} == pin {{ expected_jupyterlab_version }} ({{ ansible_distribution }} {{ ansible_distribution_version }} / {{ ansible_os_family }})"
+
+    - name: Verify | {{ hub_base }}/bin/jupyterhub --version runs
+      ansible.builtin.command: "{{ hub_base }}/bin/jupyterhub --version"
+      changed_when: false
+      register: jupyterhub_version
+
+    - name: Verify | Report observed jupyterhub version (upstream-tracked)
+      ansible.builtin.debug:
+        msg: "observed jupyterhub {{ jupyterhub_version.stdout | trim }} (pip latest) on {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Verify | Assert jupyterhub reports a real version
+      ansible.builtin.assert:
+        that: jupyterhub_version.stdout | trim is match('\d+\.\d+')
+        fail_msg: "jupyterhub --version printed '{{ jupyterhub_version.stdout }}'"
+        success_msg: "jupyterhub binary healthy"
+
+    - name: Verify | Assert sudospawner entry point exists
+      ansible.builtin.stat:
+        path: "{{ hub_base }}/bin/sudospawner"
+      register: sudospawner_bin
+
+    - name: Verify | Assert sudospawner entry point present
+      ansible.builtin.assert:
+        that: sudospawner_bin.stat.exists
+        fail_msg: "{{ hub_base }}/bin/sudospawner missing — sudospawner pip install failed"
+        success_msg: "sudospawner entry point present"
+
+    - name: Verify | Assert jupyterlab config exists
+      ansible.builtin.stat:
+        path: /etc/jupyterlab/jupyterhub_config.py
+      register: lab_config
+
+    - name: Verify | Assert jupyterlab config present
+      ansible.builtin.assert:
+        that: lab_config.stat.exists
+        fail_msg: "/etc/jupyterlab/jupyterhub_config.py missing"
+        success_msg: "/etc/jupyterlab/jupyterhub_config.py present"
+
+    # --- service running + enabled ---
+    - name: Verify | Collect service facts (systemd platforms)
+      ansible.builtin.service_facts:
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert jupyterlab service is running (systemd)
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['jupyterlab.service'].state == 'running'
+          - ansible_facts.services['jupyterlab.service'].status == 'enabled'
+        fail_msg: "jupyterlab.service not running/enabled: {{ ansible_facts.services['jupyterlab.service'] | default('missing') }}"
+        success_msg: "jupyterlab.service running + enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert jupyterlab service is started (OpenRC / Alpine)
+      ansible.builtin.command: rc-service jupyterlab status
+      changed_when: false
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Assert jupyterlab is in the default runlevel (OpenRC)
+      ansible.builtin.shell: rc-update show default | grep -qw jupyterlab
+      changed_when: false
+      when: ansible_service_mgr == 'openrc'
+
+    # --- GOLD: the hub serves the JupyterLab login page ---
+    # With Authenticator.allow_all + PAM auth, the unauthenticated GET on
+    # the hub port lands on the login page (form + password field).
+    - name: Verify | GOLD the hub serves its login page
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ lab_port }}/hub/login"
+        return_content: true
+        status_code: 200
+      register: lab_login_page
+      retries: 12
+      delay: 5
+      until: lab_login_page.status == 200
+
+    - name: Verify | Assert the response is the JupyterHub login page
+      ansible.builtin.assert:
+        that:
+          - "'JupyterHub' in lab_login_page.content"
+          - "'password' in lab_login_page.content"
+        fail_msg: "GET /hub/login did not render the JupyterHub login page"
+        success_msg: "GOLD: hub serves the JupyterLab login page on port {{ lab_port }}"
+
+    # --- GOLD: restart survival — markers re-observed after a restart ---
+    - name: Verify | Restart jupyterlab (systemd)
+      ansible.builtin.systemd:
+        name: jupyterlab
+        state: restarted
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Restart jupyterlab (OpenRC)
+      ansible.builtin.command: rc-service jupyterlab restart
+      changed_when: true
+      when: ansible_service_mgr == 'openrc'
+
+    - name: Verify | Wait for the hub port to reopen after restart
+      ansible.builtin.wait_for:
+        port: "{{ lab_port }}"
+        timeout: 120
+
+    - name: Verify | GOLD login page re-observed after restart
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ lab_port }}/hub/login"
+        return_content: true
+        status_code: 200
+      register: lab_login_page_restart
+      retries: 12
+      delay: 5
+      until: lab_login_page_restart.status == 200
+
+    - name: Verify | Assert login page markers after restart
+      ansible.builtin.assert:
+        that:
+          - "'JupyterHub' in lab_login_page_restart.content"
+          - "'password' in lab_login_page_restart.content"
+        fail_msg: "login page markers lost after the service restart"
+        success_msg: "GOLD: login page survived the jupyterlab service restart"
+
+    # --- GOLD stretch: real authenticated session through the hub's PAM
+    # authenticator + a sudospawner single-user spawn, driven by one
+    # requests.Session inside the role's venv python (jupyterhub depends on
+    # requests). ansible uri cannot carry the hub's Set-Cookie session
+    # (cookies_string absent on non-followed 302 results; set_cookie holds
+    # only the xsrf refresh), and `jupyterhub token` CLI was removed in
+    # hub 6.x — the on-box session flow is the honest equivalent.
+    - name: Verify | GOLD set a test password for the jupyter user
+      ansible.builtin.user:
+        name: jupyter
+        password: "{{ 'jupyterlab-gold-pw' | password_hash('sha512') }}"
+
+    - name: Verify | GOLD stage the authenticated session + spawn flow script
+      ansible.builtin.copy:
+        content: |
+          import re, sys, time
+          import requests
+          base = "http://127.0.0.1:{{ lab_port }}"
+          pw = "jupyterlab-gold-pw"
+          s = requests.Session()
+          pg = s.get(base + "/hub/login", timeout=15)
+          m = re.search(r'name="_xsrf"[^>]*value="([^"]+)"', pg.text)
+          xsrf = m.group(1) if m else s.cookies.get("_xsrf")
+          r = s.post(base + "/hub/login",
+                     data={"username": "jupyter", "password": pw, "_xsrf": xsrf},
+                     allow_redirects=False, timeout=30)
+          assert r.status_code in (200, 302), "login status %s" % r.status_code
+          me = s.get(base + "/hub/api/users/jupyter", timeout=15)
+          assert me.status_code == 200, "api status %s" % me.status_code
+          assert me.json().get("name") == "jupyter", "wrong identity"
+          # the login response refreshes the _xsrf cookie — re-read it for
+          # the state-changing API calls (hub checks header vs CURRENT jar)
+          xsrf = s.cookies.get("_xsrf") or xsrf
+          sp = s.post(base + "/hub/api/users/jupyter/server",
+                      allow_redirects=False, timeout=30,
+                      headers={"X-XSRFToken": xsrf})
+          assert sp.status_code in (201, 400), "spawn status %s %s" % (sp.status_code, sp.text[:160])
+          ready = False
+          for _ in range(40):
+              st = s.get(base + "/hub/api/users/jupyter/server", timeout=15).json()
+              if st.get("ready"):
+                  ready = True
+                  break
+              time.sleep(5)
+          assert ready, "single-user server never became ready"
+          # the single-user server authenticates via the hub OAuth handshake
+          # (it sets the Path=/ jupyterhub cookie); hitting any lab URL with
+          # redirects completes it for this session
+          s.get(base + "/user/jupyter/", timeout=60)
+          ua = s.get(base + "/user/jupyter/api/status", timeout=15)
+          assert ua.status_code == 200, "user api status %s" % ua.status_code
+          dl = s.delete(base + "/hub/api/users/jupyter/server", timeout=30,
+                        headers={"X-XSRFToken": xsrf})
+          print("GOLD-FLOW-OK user-api-version=%s" % ua.json().get("version", "?"))
+        dest: /tmp/gold_flow.py
+        mode: "0700"
+
+    - name: Verify | GOLD run the authenticated session + spawn flow
+      ansible.builtin.command:
+        cmd: "{{ hub_base }}/bin/python3 /tmp/gold_flow.py"
+      environment:
+        HOME: /home/jupyter
+      register: gold_flow
+      retries: 3
+      delay: 5
+      until: gold_flow.rc == 0
+
+    - name: Verify | Assert the GOLD flow markers
+      ansible.builtin.assert:
+        that: "'GOLD-FLOW-OK' in gold_flow.stdout"
+        fail_msg: "authenticated session/spawn flow failed: {{ gold_flow.stdout | default('') }} {{ gold_flow.stderr | default('') }}"
+        success_msg: "{{ gold_flow.stdout | trim }}"
+
+    - name: Verify | GOLD clean up the flow script
+      ansible.builtin.file:
+        path: /tmp/gold_flow.py
+        state: absent

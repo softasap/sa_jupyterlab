@@ -1,0 +1,106 @@
+---
+# Verify sa_jupyterlab in docker: container-safe subset — the pinned
+# binaries execute from the venv and a --generate-config round-trip proves
+# the installed hub produces a real config. The converge passes
+# docker_test so config patching (and thus full service/HTTP GOLD, which
+# depends on the patched config) is exercised in the default libvirt
+# scenario.
+- name: Verify sa_jupyterlab installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # keep in sync with defaults/main.yml
+    hub_base: /opt/jupyterhub
+    expected_jupyterlab_version: "4.7.0"
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Assert distro nodejs package is installed
+      ansible.builtin.command: node --version
+      changed_when: false
+
+    - name: Verify | Resolve configurable-http-proxy absolute path
+      ansible.builtin.shell: |
+        for bin in "$(command -v configurable-http-proxy 2>/dev/null)" /usr/local/bin/configurable-http-proxy /usr/bin/configurable-http-proxy; do
+          [ -x "$bin" ] && { echo "$bin"; exit 0; }
+        done
+        exit 1
+      changed_when: false
+      register: chp_path
+
+    - name: Verify | configurable-http-proxy --version runs (absolute path)
+      ansible.builtin.command: "{{ chp_path.stdout | trim }} --version"
+      changed_when: false
+      register: chp_version
+
+    - name: Verify | Assert configurable-http-proxy reports a real version
+      ansible.builtin.assert:
+        that: chp_version.stdout | trim is match('\d+\.\d+')
+        fail_msg: "configurable-http-proxy --version printed '{{ chp_version.stdout }}'"
+        success_msg: "observed configurable-http-proxy {{ chp_version.stdout | trim }}"
+
+    - name: Verify | {{ hub_base }}/bin/jupyter-lab --version runs
+      ansible.builtin.command: "{{ hub_base }}/bin/jupyter-lab --version"
+      changed_when: false
+      register: jupyterlab_version
+
+    - name: Verify | Assert jupyterlab reports the pinned version
+      ansible.builtin.assert:
+        that: (jupyterlab_version.stdout | trim) == expected_jupyterlab_version
+        fail_msg: "jupyterlab --version = '{{ jupyterlab_version.stdout | trim }}', expected {{ expected_jupyterlab_version }}"
+        success_msg: "observed jupyterlab {{ jupyterlab_version.stdout | trim }} == pin {{ expected_jupyterlab_version }} (docker)"
+
+    - name: Verify | {{ hub_base }}/bin/jupyterhub --version runs
+      ansible.builtin.command: "{{ hub_base }}/bin/jupyterhub --version"
+      changed_when: false
+      register: jupyterhub_version
+
+    - name: Verify | Assert jupyterhub reports a real version
+      ansible.builtin.assert:
+        that: jupyterhub_version.stdout | trim is match('\d+\.\d+')
+        fail_msg: "jupyterhub --version printed '{{ jupyterhub_version.stdout }}'"
+        success_msg: "observed jupyterhub {{ jupyterhub_version.stdout | trim }} (docker)"
+
+    - name: Verify | Assert sudospawner entry point exists
+      ansible.builtin.stat:
+        path: "{{ hub_base }}/bin/sudospawner"
+      register: sudospawner_bin
+
+    - name: Verify | Assert sudospawner entry point present
+      ansible.builtin.assert:
+        that: sudospawner_bin.stat.exists
+        fail_msg: "{{ hub_base }}/bin/sudospawner missing — sudospawner pip install failed"
+        success_msg: "sudospawner entry point present"
+
+    # --- GOLD: the installed hub executes real code (container-safe) ---
+    - name: Verify | Generate unique gold config dir
+      ansible.builtin.set_fact:
+        gold_dir: "/tmp/sa_jupyterlab-gold-{{ inventory_hostname }}-{{ 100000 | random }}"
+
+    - name: Verify | Create gold config dir
+      ansible.builtin.file:
+        path: "{{ gold_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Verify | GOLD jupyterhub --generate-config round-trip
+      ansible.builtin.command: "{{ hub_base }}/bin/jupyterhub --generate-config"
+      args:
+        chdir: "{{ gold_dir }}"
+        creates: "{{ gold_dir }}/jupyterhub_config.py"
+
+    - name: Verify | GOLD assert generated config is a real hub config
+      ansible.builtin.command: grep -q "c = get_config()" "{{ gold_dir }}/jupyterhub_config.py"
+      changed_when: false
+
+    - name: Verify | Report gold round-trip result
+      ansible.builtin.debug:
+        msg: "GOLD ok: {{ hub_base }}/bin/jupyterhub --generate-config produced a real jupyterhub_config.py"
+
+    - name: Verify | Clean up gold config dir
+      ansible.builtin.file:
+        path: "{{ gold_dir }}"
+        state: absent
