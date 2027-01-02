@@ -1,78 +1,84 @@
 ---
-  #  sa-python-anaconda v 1.2.0
-  - name: Anaconda | check for install
-    ansible.builtin.command: "test -e {{ anaconda_current_dir }}/bin/conda"
-    ignore_errors: true
-    changed_when: False
-    register: anaconda_installed
-    tags:
-      - anaconda
+# Anaconda path (opt-in via option_install_anaconda). Ported honestly from
+# the legacy tasks (installer -> perms -> symlink -> conda update ->
+# profile -> extra packages) with the sa-python-anaconda sibling's ToS
+# gotcha: conda >= 25 refuses channel ops until the channel ToS is
+# accepted, and `conda tos accept --channel defaults` silently does NOT
+# register — the URL-keyed channels must be accepted explicitly.
+# The legacy `conda install setuptools` shim is gone: modern distributions
+# ship setuptools.
+- name: Anaconda | check for install
+  ansible.builtin.command: "test -e {{ anaconda_current_dir }}/bin/conda"
+  ignore_errors: true
+  changed_when: false
+  failed_when: false
+  register: anaconda_installed
 
-  - block:
-
+- name: Anaconda | installer block (runs only when conda is absent)
+  when: anaconda_installed is failed
+  block:
     - name: Anaconda | get web install
       ansible.builtin.get_url:
         url: 'https://repo.continuum.io/archive/{{ anaconda_name }}.sh'
-            # https://repo.anaconda.com/archive/Anaconda3-2020.02-Linux-x86_64.sh
         dest: /tmp/anaconda_installer.sh
-        mode: 0755
-      tags:
-        - anaconda
+        mode: "0755"
 
     - name: Anaconda | execute web install
       ansible.builtin.command: "/tmp/anaconda_installer.sh -b -p {{ anaconda_install_dir }}"
-      become: yes
-      tags:
-        - anaconda
+      become: true
+      changed_when: true
 
     - name: Anaconda | Reset rights, group owner
-      ansible.builtin.file: dest="{{ anaconda_install_dir }}" owner=root group="{{ anaconda_group | default('root') }}" recurse=yes
-      become: yes
-      tags:
-        - anaconda
+      ansible.builtin.file:
+        dest: "{{ anaconda_install_dir }}"
+        owner: root
+        group: "{{ anaconda_group | default('root') }}"
+        recurse: yes
+      become: true
 
     - name: Anaconda | Reset rights, group write
-      ansible.builtin.command: chmod -R g+w {{ anaconda_install_dir }}
-      become: yes
-      tags:
-        - anaconda
-        - skip_ansible_lint
+      ansible.builtin.file:
+        path: "{{ anaconda_install_dir }}"
+        mode: "g+w"
+        recurse: yes
+      become: true
 
     - name: Anaconda | Link current
-      ansible.builtin.file: src="{{ anaconda_install_dir }}" dest="{{ anaconda_current_dir }}" state=link
-      become: yes
-      tags:
-        - anaconda
+      ansible.builtin.file:
+        src: "{{ anaconda_install_dir }}"
+        dest: "{{ anaconda_current_dir }}"
+        state: link
+      become: true
 
+    # conda >= 25 ToS: accept the URL-keyed channels explicitly (the
+    # `--channel defaults` form does not register — sa-python-anaconda)
+    - name: Anaconda | Accept conda channel ToS
+      ansible.builtin.command:
+        cmd: "{{ anaconda_conda_bin }} tos accept --override-channels --channel {{ item }}"
+      become: true
+      changed_when: true
+      loop:
+        - https://repo.anaconda.com/pkgs/main
+        - https://repo.anaconda.com/pkgs/r
 
-    when: anaconda_installed is failed
+- name: Anaconda | Update packages
+  ansible.builtin.command: "{{ anaconda_conda_bin }} update -y --all"
+  when: option_anaconda_update_packages
+  become: true
+  changed_when: true
 
-  - name: Anaconda | Update packages
-    ansible.builtin.command: "{{ anaconda_current_dir }}/bin/conda update -y --all"
-    when: option_anaconda_update_packages
-    become: yes
-    tags:
-      - anaconda
+- name: Anaconda | add to profile
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/anaconda_profile.sh.j2"
+    dest: "/etc/profile.d/anaconda_profile.sh"
+    mode: "0644"
+  when: option_anaconda_addtoprofile
+  become: true
 
-  - name: Ensure python3-distutils present
-    ansible.builtin.command: "{{ anaconda_current_dir }}/bin/conda install -y -c anaconda setuptools"
-    become: yes
-    tags:
-      - anaconda
-      - skip_ansible_lint
-
-  - name: Anaconda | add to profile
-    ansible.builtin.template:
-      src: "{{ role_dir }}/templates/anaconda_profile.sh.j2"
-      dest: "/etc/profile.d/anaconda_profile.sh"
-      mode: "0644"
-    when:  option_anaconda_addtoprofile
-    become: yes
-    tags:
-      - anaconda
-
-  - name: Anaconda | install additional packages
-    ansible.builtin.command: "{{ anaconda_conda_bin }} install -y -c {{ item }}"
-    changed_when: not (conda_install_result.stdout | search('All requested packages already installed'))
-    with_items: "{{ anaconda_additional_packages | default([]) }}"
-    register: conda_install_result
+- name: Anaconda | install additional packages
+  ansible.builtin.command:
+    cmd: "{{ anaconda_conda_bin }} install -y -c {{ item }}"
+  changed_when: "'All requested packages already installed' not in conda_install_result.stdout"
+  with_items: "{{ anaconda_additional_packages | default([]) }}"
+  register: conda_install_result
+  become: true

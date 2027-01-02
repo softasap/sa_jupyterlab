@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+# OpenRC service for JupyterLab (Alpine matrix platform). The config sets
+# spawner_class + cookie secret + db_url; here we only point the hub at it.
+
+name="jupyterlab"
+description="Multi-user JupyterLab server (jupyterhub)"
+command="{{ jupyterhub_python_base_dir }}/bin/jupyterhub"
+command_args="-f /etc/jupyterlab/jupyterhub_config.py"
+command_user="jupyter:jupyter"
+command_background="yes"
+pidfile="/run/jupyterlab.pid"
+# run from the jupyter home (mirrors the systemd unit's WorkingDirectory):
+# jupyterhub 6 creates its relative token-key dir jupyterhub_token_keys
+# under the CWD, which must be writable by the service user
+directory="/home/jupyter"
+output_log="/var/log/jupyterlab/jupyterlab.log"
+error_log="/var/log/jupyterlab/jupyterlab.err.log"
+# prepend (not replace) PATH: openrc-run sources this script into its own
+# shell and needs /lib/rc/bin + /sbin to find its own helpers
+export PATH="{{ jupyterhub_python_base_dir }}/bin:/usr/local/bin:$PATH"
+export HOME="/home/jupyter"
+
+depend() {
+	need net
+	use logger
+}

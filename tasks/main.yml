@@ -1,71 +1,67 @@
 ---
-# tasks file for sa_jupyterlab
-  - name: Set installation facts for python3
-    set_fact:
-      jupyterhub_python_base_dir: /usr/local
-      jupyterhub_python_interpreter: /usr/local/bin/python3
-      jupyterhub_pip: /usr/local/bin/pip3
-    when: jupyterhub_python == "python3"
+# JupyterLab port (2026 boilerplate). Keeps the legacy composite shape —
+# git / python runtime / anaconda / nodejs / jupyterlab include_tasks — with
+# every path made honest:
+#   * virtualenv | default (selector default) -> venv /opt/jupyterhub on the
+#     distro python3 (AppStream python3.11 on RedHat)
+#   * python3 -> the same venv (legacy /usr/local source-build dropped, EOL)
+#   * anaconda -> conda install owns the stack (opt-in option_install_anaconda)
+# Version policy: jupyterlab == pinned jupyterlab_version (4.x, live
+# verified); jupyterhub / sudospawner / jupyterhub-systemdspawner track pip
+# latest; git / nodejs are distro-tracked. The legacy rustup triple-install
+# (curl | sh for jupyter/current/root) and the node cap_net_bind_service
+# capability were dropped — jupyterlab 4.x ships as wheels (no rust
+# toolchain needed) and the hub binds port 8000 (no privileged-port need).
+# The duplicated jupyter group/user creation (legacy had it in main.yml AND
+# tasks_jupyterlab.yml) now lives once in tasks_jupyterlab.yml.
 
-  - name: Set installation facts for anaconda
-    set_fact:
-      jupyterhub_python_base_dir: "{{ anaconda_current_dir }}"
-      jupyterhub_python_interpreter: "{{ anaconda_current_dir }}/bin/python"
-      jupyterhub_pip: "{{ anaconda_current_dir }}/bin/pip"
-    when: jupyterhub_python == "anaconda"
+- name: JupyterLab | Assert the python runtime selector is supported
+  ansible.builtin.assert:
+    that: jupyterhub_python in ['virtualenv', 'default', 'python3', 'anaconda']
+    fail_msg: "jupyterhub_python must be one of virtualenv/default/python3/anaconda, got '{{ jupyterhub_python }}'"
+    success_msg: "python runtime selector: {{ jupyterhub_python }} ({{ 'venv ' + jupyterhub_python_base_dir if jupyterhub_python != 'anaconda' else anaconda_current_dir }})"
 
-  - name: JupyterHub | create jupyter group
-    group: name=jupyter state=present
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | Assert anaconda selector requires the install option
+  ansible.builtin.assert:
+    that: option_install_anaconda | bool
+    fail_msg: "jupyterhub_python: 'anaconda' requires option_install_anaconda: true"
+  when: jupyterhub_python == 'anaconda'
 
-  - name: JupyterHub | create jupyter user
-    user: name=jupyter state=present groups=jupyter,shadow
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | Assert anaconda is not requested on musl hosts
+  ansible.builtin.assert:
+    that: ansible_os_family != 'Alpine'
+    fail_msg: "conda binaries are glibc-only — the anaconda path is unsupported on Alpine"
+  when: option_install_anaconda | bool
 
-  - name: Debug | ansible python version
-    debug: var="ansible_python_version"
+- name: Set installation facts for the venv python
+  ansible.builtin.set_fact:
+    jupyterhub_python_base_dir: /opt/jupyterhub
+    jupyterhub_python_interpreter: /opt/jupyterhub/bin/python3
+    jupyterhub_pip: /opt/jupyterhub/bin/pip3
+  when: jupyterhub_python != 'anaconda'
 
-  - name: JupyterLab | install rustup for jupyter user
-    shell: curl https://sh.rustup.rs -sSf | sh -s -- -y
-    args:
-      creates: "~/.cargo/bin/"
-    become: yes
-    become_user: jupyter
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: Set installation facts for anaconda
+  ansible.builtin.set_fact:
+    jupyterhub_python_base_dir: "{{ anaconda_current_dir }}"
+    jupyterhub_python_interpreter: "{{ anaconda_current_dir }}/bin/python"
+    jupyterhub_pip: "{{ anaconda_current_dir }}/bin/pip"
+  when: jupyterhub_python == 'anaconda'
 
-  - name: JupyterLab | install rustup for current user
-    shell: curl https://sh.rustup.rs -sSf | sh -s -- -y
-    args:
-      creates: "~/.cargo/bin/"
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: GIT | include git tasks
+  ansible.builtin.include_tasks: tasks_git.yml
+  when: option_install_git | bool
 
-  - name: JupyterLab | install rustup for root
-    shell: curl https://sh.rustup.rs -sSf | sh -s -- -y
-    args:
-      creates: "~/.cargo/bin/"
-    become: yes
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: Python3 | include python3 tasks
+  ansible.builtin.include_tasks: tasks_python3.yml
+  when: option_install_python3 | bool
 
-  - include_tasks: tasks_git.yml
-    when: option_install_git
+- name: Anaconda | include anaconda tasks
+  ansible.builtin.include_tasks: tasks_py_anaconda.yml
+  when: option_install_anaconda | bool
 
-  - include_tasks: tasks_python3.yml
-    when: option_install_python3
+- name: NodeJS | include nodejs tasks
+  ansible.builtin.include_tasks: tasks_nodejs.yml
+  when: option_install_nodejs | bool
 
-  - include_tasks: tasks_py_anaconda.yml
-    when: option_install_anaconda
-
-  - include_tasks: tasks_nodejs.yml
-    when: option_install_nodejs
-
-  - include_tasks: tasks_jupyterlab.yml
+- name: JupyterLab | include jupyterlab tasks
+  ansible.builtin.include_tasks: tasks_jupyterlab.yml

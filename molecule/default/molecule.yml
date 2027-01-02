@@ -1,12 +1,14 @@
+# respect historical role name with dash
+role_name_check: 1
 driver:
   name: vagrant
   provider:
-    # Can be any supported provider (virtualbox, parallels, libvirt, etc)
-    # Defaults to virtualbox
-    name: virtualbox
+    # libvirt (KVM/QEMU) is the default provider. Any other vagrant-supported
+    # provider (virtualbox, parallels, vmware_desktop, ...) can be used here.
+    name: libvirt
   # Run vagrant up with --provision.
   # Defaults to --no-provision)
-  provision: no
+  provision: false
   # vagrant-cachier configuration
   # Defaults to 'machine'
   # Any value different from 'machine' or 'box' will disable it
@@ -14,26 +16,82 @@ driver:
   # If set to false, set VAGRANT_NO_PARALLEL to '1'
   # Defaults to true - but that can cause issues with multiple machines
   parallel: false
-  default_box: 'ubuntu/jammy64'
+  default_box: 'cloud-image/ubuntu-24.04'
 platforms:
-  - name: ubuntu2204
-    box: ubuntu/jammy64
+  - name: ubuntu2404
+    box: cloud-image/ubuntu-24.04
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: debian13
+    box: debian/trixie64
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+  - name: rocky9
+    box: generic/rocky9
+    # 2x bump (2048->4096) per owner directive while chasing the rocky9 sshd
+    # wedge; OOM was later EXCLUDED by on-box evidence (empty
+    # 'journalctl -k --grep=oom', real cause = OpenSSL/openssh ABI split,
+    # see converge pre-task below). Kept: the venv + hub + spawned
+    # single-user lab (GOLD stretch) legitimately uses the headroom.
     memory: 4096
     cpus: 2
     interfaces:
       - network_name: private_network
         type: dhcp
         auto_config: true
-    instance_raw_config_args:
-      - "vbguest.auto_update = false"   # yamllint disable-line
-      - "disksize.size = '50GB'"
-    provider_raw_config_args:
-      - "customize [ 'modifyvm', :id, '--uartmode1', 'disconnected' ]"
+  - name: alpine319
+    box: generic/alpine319
+    memory: 2048
+    cpus: 2
+    interfaces:
+      - network_name: private_network
+        type: dhcp
+        auto_config: true
+
+
 provisioner:
   name: ansible
   log: true
   scenario:
     name: default
+  inventory:
+    host_vars:
+      ubuntu2404:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        # pin the CONNECTION interpreter per platform: ansible's
+        # interpreter discovery picks the highest-version python3, which
+        # changes mid-flight once the role installs python3.11 on EL (and
+        # would then demand packaging for it). Discovery also can't be
+        # disabled from ansible.cfg — ansible_python_interpreter only
+        # works as an inventory var.
+        ansible_python_interpreter: /usr/bin/python3
+        # ansible injects its own ControlPersist=60s AFTER ssh_args from
+        # config, so a long verify play outlives the mux master and the
+        # next task multiplexes a stale socket (instant "Failed to connect
+        # to the host via ssh:" UNREACHABLE). host-var args are appended
+        # last on the ssh command line, so they win: keep masters alive
+        # for the whole scenario.
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      debian13:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        ansible_python_interpreter: /usr/bin/python3
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      rocky9:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        ansible_python_interpreter: /usr/bin/python3
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
+      alpine319:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+        ansible_python_interpreter: /usr/bin/python3
+        ansible_ssh_common_args: "-o ControlPersist=600s -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no"
   config_options:
     defaults:
       allow_world_readable_tmpfiles: true
@@ -42,5 +100,3 @@ provisioner:
       # https://github.com/ansible-community/molecule/issues/249
       # https://github.com/ansible-community/molecule/issues/2626
       ansible_python_interpreter: /usr/bin/python3
-verifier:
-  name: ansible

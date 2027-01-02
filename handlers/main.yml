@@ -1,2 +1,9 @@
 ---
-# handlers file for sa_jupyterlab
+# Restart-only boilerplate. In include_role molecule flows notify → role
+# handler can fail with "handler not found" on ansible 2.18, so critical
+# sequencing (daemon-reload, service start) stays INLINE in
+# tasks_jupyterlab.yml.
+- name: Restart jupyterlab
+  ansible.builtin.service:
+    name: jupyterlab
+    state: restarted

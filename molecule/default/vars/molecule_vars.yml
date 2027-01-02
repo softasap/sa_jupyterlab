@@ -1,0 +1,6 @@
+---
+# molecule default vars for sa_jupyterlab — intentionally light: the role's
+# own defaults (venv at /opt/jupyterhub on the distro python3, pinned
+# jupyterlab, upstream-tracked jupyterhub) are the behavior under test;
+# override jupyterhub_python / jupyterhub_properties per host here if a
+# scenario needs different layout.

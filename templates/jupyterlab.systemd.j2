@@ -3,13 +3,19 @@ Description=Jupyterlab
 After=syslog.target network.target
 
 [Service]
+Type=simple
 User=jupyter
-Environment="PATH={{jupyterhub_python_base_dir}}/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+Environment="PATH={{ jupyterhub_python_base_dir }}/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
 Environment="HOME=/home/jupyter"
-Environment="ANACONDA_DIR={{anaconda_current_dir}}"
-Environment="JPY_COOKIE_SECRET=\"$(openssl rand -hex 1024)\""
+Environment="ANACONDA_DIR={{ anaconda_current_dir }}"
 WorkingDirectory=/home/jupyter
-ExecStart={{jupyterhub_python_base_dir}}/bin/jupyterhub -f /etc/jupyterlab/jupyterhub_config.py
+Restart=on-failure
+# legacy template had Environment="JPY_COOKIE_SECRET=\"$(openssl rand -hex
+# 1024)\"" — systemd Environment= performs no command substitution (the
+# literal string leaked) and the cookie secret is pinned in
+# jupyterhub_config.py via c.JupyterHub.cookie_secret; the broken line was
+# dropped, not replaced.
+ExecStart={{ jupyterhub_python_base_dir }}/bin/jupyterhub -f /etc/jupyterlab/jupyterhub_config.py
 
 [Install]
 WantedBy=multi-user.target
