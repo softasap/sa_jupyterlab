@@ -1,16 +1,106 @@
 ---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# Pre-tasks needing root (apt cache refresh) carry their own become: true,
+# which is NOT inherited by include_role.
+#
+# gather_facts is off: a fresh generic/rocky9 box can still be in its
+# post-boot reboot window (cloud-init power_state) when converge starts,
+# and play-level facts gathering fails irrecoverably on an unreachable
+# host before any pre_task can run. wait_for_connection rides the window
+# out instead (up to timeout), THEN python is bootstrapped inline (the
+# generic/alpine319 box ships v3.18-era repos with a stale index and
+# molecule's silent python bootstrap can roll back — the raw bootstrap
+# with apk update first is deterministic on fresh boxes; debian/rocky
+# pass through the `command -v python3` check), and facts are gathered
+# explicitly.
 - name: Converge
   hosts: all
+  gather_facts: false
 
   pre_tasks:
-    - debug: msg="Pre tasks section for {{ansible_host}}"
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
 
-    - set_fact:
+    - name: Wait for freshly created boxes to settle (first-boot reboot window)
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+        sleep: 10
+
+    - name: Bootstrap python3 for Ansible (fresh boxes without it)
+      ansible.builtin.raw: |
+        command -v /usr/bin/python3 >/dev/null 2>&1 && exit 0
+        if command -v apk >/dev/null 2>&1; then apk update && apk add python3; \
+        elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends python3; \
+        elif command -v dnf >/dev/null 2>&1; then dnf install -y python3; \
+        else echo "no known package manager for python3 bootstrap"; exit 1; fi
+      become: true
+      changed_when: false
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    - name: Pre tasks debug
+      ansible.builtin.debug:
+        msg: "Pre tasks section for {{ ansible_host }}"
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
         remote_ip_address: "{{ ansible_host }}"
 
-    - include_vars: "playbook_vars.yml"
+    - name: Include default vars
+      ansible.builtin.include_vars:
+        file: "vars/molecule_vars.yml"
 
-  roles:
-     - {
-        role: "sa_jupyterlab"
-       }
+    # fresh generic boxes (seen on generic/rocky9) self-reboot mid-run when
+    # converge collides with first-boot background activity. rc 124 = still
+    # running after 300s: FAIL — rc 127 (no cloud-init) passes.
+    - name: Wait for cloud-init to settle on freshly created boxes
+      ansible.builtin.shell: timeout 300 cloud-init status --wait
+      changed_when: false
+      register: cloud_init_settle
+      failed_when: cloud_init_settle.rc == 124
+
+    # cloud images ship months-old apt lists — refresh before the role
+    # installs packages. cache_valid_time keeps idempotence green;
+    # retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    # generic/rocky9 4.3.12 is Rocky 9.3 GA (openssh built against OpenSSL
+    # 3.0.7) while its dnf mirrors are current el9_9 (OpenSSL 3.5.x): any
+    # dnf install that pulls an openssl upgrade (nodejs does) breaks sshd —
+    # sshd re-execs per connection and every new connection aborts with
+    # "OpenSSL version mismatch. Built against 30000070, you have
+    # 305000a0" (kex_exchange_identification reset), and sshd.service
+    # stays failed across reboots. Keep openssh + openssl in lockstep
+    # BEFORE the role touches dnf (box hygiene, mirrors the apt refresh
+    # pre-task; role code stays box-agnostic).
+    - name: Refresh dnf package state (RedHat family)
+      ansible.builtin.dnf:
+        name:
+          - openssh
+          - openssh-server
+          - openssh-clients
+          - openssl
+        state: latest
+      become: true
+      retries: 5
+      delay: 30
+      register: dnf_refresh
+      until: dnf_refresh is not failed
+      when: ansible_pkg_mgr == 'dnf'
+
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"

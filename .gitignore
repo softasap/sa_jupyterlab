@@ -8,4 +8,10 @@ __pycache__/
 *.pyc
 .venv
 .cache
-.aider*
+.aid*
+.ansible
+.agents/
+.codegraph/
+.commandcode/
+auto-patch.sh
+.python-version

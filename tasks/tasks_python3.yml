@@ -1,94 +1,39 @@
---- # 1.6.0
-  - name: Python3 | Check is installed
-    ansible.builtin.command: "python3 --version"
-    register: py3_installed
-    ignore_errors: true
-    failed_when: "'Python {{ python_version }}' not in py3_installed.stdout"
-    changed_when: False
-    tags:
+---
+# Distro python3 + venv prerequisites. The legacy tasks_python3.yml
+# downloaded a Python-{{ python_version }}.tgz from python.org and compiled
+# it into /usr/local (with the option_install_epel / python_major_version
+# machinery) — dropped: EOL point releases, and jupyterlab 4.x installs as
+# wheels on every supported distro python3 (sa-python source-build sunset
+# precedent).
+- name: Python3 | Install distro python3 + venv prerequisites (Debian family)
+  ansible.builtin.apt:
+    name:
       - python3
+      - python3-venv
+    state: present
+  become: true
+  when: ansible_os_family == 'Debian'
 
-  - name: Python3 | install dependencies
-    ansible.builtin.apt:
-      pkg:
-        - make
-        - build-essential
-        - libffi-dev
-        - zlib1g-dev
-        #- libreadline-gplv2-dev
-        - libncursesw5-dev
-        - libssl-dev
-        - libsqlite3-dev
-        - tk-dev
-        - libgdbm-dev
-        - libc6-dev
-        - libbz2-dev
-      state: present
-    retries: 3
-    register: result
-    until: result is not failed
-    when: py3_installed  is failed and ansible_distribution in ["Ubuntu"]
-    become: yes
-    tags:
+# jupyterlab 4.x needs python >= 3.11; RHEL9-family default python3 is 3.9,
+# so the venv is built on AppStream python3.11 instead. python3-packaging
+# stays on the CONNECTION interpreter (3.9): the ansible pip module imports
+# it there (generic/rocky9 box ships without it).
+- name: Python3 | Install distro python3 + venv prerequisites (RedHat family)
+  ansible.builtin.dnf:
+    name:
       - python3
+      - python3-packaging
+      - python3.11
+      - python3.11-pip
+    state: present
+  become: true
+  when: ansible_os_family == 'RedHat'
 
-  - name: Python3 | install dependencies
-    ansible.builtin.apt:
-      pkg:
-        - "gcc"
-        - "glibc"
-        - "glibc-common"
-        - "gd"
-        - "gd-devel"
-        - "zlib-devel"
-      state: present
-    retries: 3
-    register: result
-    until: result is not failed
-    become: yes
-    when: py3_installed  is failed and ansible_distribution in ["Redhat", "CentOS"]
-    tags:
+- name: Python3 | Install distro python3 + venv prerequisites (Alpine)
+  community.general.apk:
+    name:
       - python3
-
-  - name: Python3 | Download distribution
-    ansible.builtin.get_url:
-      url: "https://www.python.org/ftp/python/{{ python_version }}/Python-{{ python_version }}.tgz"
-      dest: /tmp/Python-{{ python_version }}.tgz
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | Unpack distribution
-    ansible.builtin.unarchive:
-      src: /tmp/Python-{{ python_version }}.tgz
-      dest: /tmp
-      remote_src: yes
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | Configure for install
-    ansible.builtin.command: "./configure"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    tags:
-      - python3
-
-  - name: Python3 | make
-    ansible.builtin.command: "make"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    become: yes
-    tags:
-      - python3
-
-  - name: Python3 | make install
-    ansible.builtin.command: "make install"
-    args:
-      chdir: "/tmp/Python-{{ python_version }}"
-    when: py3_installed  is failed
-    become: yes
-    tags:
-      - python3
+      - py3-pip
+    state: present
+  become: true
+  when: ansible_os_family == 'Alpine'

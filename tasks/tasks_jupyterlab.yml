@@ -1,173 +1,232 @@
 ---
+# The jupyterlab stack: jupyterhub + jupyterlab (pinned) + sudospawner +
+# jupyterhub-systemdspawner in the configured python (venv /opt/jupyterhub
+# on distro python3.11-by-default, or the conda install in anaconda mode),
+# served via the hub's configurable-http-proxy behind jupyterlab.service.
+# Legacy wheel-unneeded bits dropped here: the triple rustup curl|sh (all
+# components ship as wheels now) and the cap_net_bind_service capability on
+# /usr/bin/node (hub/proxy bind port 8000, no privileged port involved).
 
-  - name: JupyterLab | npm configurable-http-proxy
-    community.general.npm:
-      name: configurable-http-proxy
-      global: yes
-      state: present
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | Install sudo (sudospawner needs it; stock Alpine lacks it)
+  ansible.builtin.package:
+    name: sudo
+    state: present
+  become: true
 
-  - name: JupyterLab | create jupyter group
-    ansible.builtin.group:
-      name: jupyter
-      state: present
-    become: yes
-    tags:
-      - jupyterlab
+# PAMAuthenticator (the hub default) imports pamela, which dlopens libpam
+# and resolves pam_strerror — stock Alpine has no PAM stack and the hub
+# dies at startup with "AttributeError: Symbol not found: pam_strerror".
+- name: JupyterLab | Install linux-pam (Alpine, hub's PAM authenticator)
+  community.general.apk:
+    name: linux-pam
+    state: present
+  become: true
+  when: ansible_os_family == 'Alpine'
 
-  - name: JupyterLab | create jupyter user
-    ansible.builtin.user:
-      name: jupyter
-      state: present
-      groups: jupyter,shadow
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | create jupyter group
+  ansible.builtin.group:
+    name: jupyter
+    state: present
+  become: true
 
-  # do not forget to set a password for such user in order to impersonate on spawner
-  - name: JupyterLab | Add users to jupyter group
-    ansible.builtin.user:
-      name: "{{ item }}"
-      groups: jupyter
-      append: yes
-    become: yes
-    loop: "{{ jupyterhub_users }}"
+- name: JupyterLab | create jupyter user
+  ansible.builtin.user:
+    name: jupyter
+    state: present
+    # only the Debian family ships a 'shadow' group (legacy: jupyter,shadow
+    # for PAM shadow access on Ubuntu)
+    groups: "{{ 'jupyter,shadow' if ansible_os_family == 'Debian' else 'jupyter' }}"
+    # ansible's Alpine user class always shells out to busybox adduser,
+    # which fails with "group in use" when the same-named group already
+    # exists and no primary group is passed — busybox only maps the PRIMARY
+    # group to adduser -G.
+    group: "{{ 'jupyter' if ansible_os_family == 'Alpine' else omit }}"
+  become: true
 
-  - name: JupyterLab | create jupyter config folder
-    ansible.builtin.file:
-      path: /etc/jupyterlab
-      state: directory
-      mode: 0755
-      owner: jupyter
-      group: jupyter
-    become: yes
-    tags:
-      - jupyterlab
+# legacy jupyterhub_users semantics: lab users join the jupyter group.
+# Users missing on the target host (the 'ubuntu' default does not exist on
+# debian/rocky/alpine) are skipped instead of failing the run.
+- name: JupyterLab | Check which lab users exist on this host
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ item }}"
+  loop: "{{ jupyterhub_users }}"
+  failed_when: false
+  changed_when: false
+  register: lab_users_check
 
-  - name: JupyterLab | create jupyter sqllitedb folder
-    ansible.builtin.file:
-      path: /etc/jupyterlab/db
-      state: directory
-      owner: jupyter
-      group: jupyter
-      mode: "u=rwx,g=rwx,o="
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | Add existing lab users to the jupyter group
+  ansible.builtin.user:
+    name: "{{ item.item }}"
+    groups: jupyter
+    append: true
+  loop: "{{ lab_users_check.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc | default(1) == 0
+  become: true
 
-  - name: JupyterLab | allow sudoer for jupyter command
-    ansible.builtin.template:
-      src: "{{ role_dir }}/templates/jupyter_sudoers_d.j2"
-      dest: /etc/sudoers.d/jupyter
-      mode: 0440
-      owner: root
-      group: root
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | create jupyter config folder
+  ansible.builtin.file:
+    path: /etc/jupyterlab
+    state: directory
+    mode: "0755"
+    owner: jupyter
+    group: jupyter
+  become: true
 
-  - name: JupyterLab | install jupyter installation venv directory
-    ansible.builtin.shell: "python{{ python_major_version }} -m venv /opt/jupyterhub/"
-    args:
-      creates: /opt/jupyterhub/bin
-    become: yes
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: JupyterLab | create jupyter sqllitedb folder
+  ansible.builtin.file:
+    path: /etc/jupyterlab/db
+    state: directory
+    owner: jupyter
+    group: jupyter
+    mode: "u=rwx,g=rwx,o="
+  become: true
 
-  - name: JupyterLab | install components
-    ansible.builtin.pip:
-       executable: "{{ jupyterlab_pip | default('/opt/jupyterhub/bin/pip3') }}"
-       extra_args: '--upgrade'
-       name:
-        - pip
-    become: yes
-    when: option_upgrade_pip_in_jupyter_venv
-    tags:
-      - jupyterlab
+# do not forget to set a password for lab users in order to impersonate
+# through the PAM spawner path
+- name: JupyterLab | allow sudoer for jupyter command
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/jupyter_sudoers_d.j2"
+    dest: /etc/sudoers.d/jupyter
+    mode: "0440"
+    owner: root
+    group: root
+    validate: /usr/sbin/visudo -csf %s
+  become: true
 
-  - name: JupyterLab | Set capabilities for Node.js binary (port 80)
-    community.general.capabilities:
-      path: /usr/bin/node
-      capability: cap_net_bind_service=+ep
-      state: present
-    become: yes
-    ignore_errors: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | create the jupyterlab venv
+  # anaconda mode: the conda install owns the stack (no venv layer)
+  ansible.builtin.command: "{{ jupyterlab_venv_python }} -m venv {{ jupyterhub_python_base_dir }}"
+  args:
+    creates: "{{ jupyterhub_python_base_dir }}/bin/activate"
+  become: true
+  when: jupyterhub_python != 'anaconda'
 
-  - name: JupyterLab | install components
-    ansible.builtin.pip:
-       executable: "{{ jupyterlab_pip | default('/opt/jupyterhub/bin/pip3') }}"
-       extra_args: '--upgrade'
-       name:
-        - wheel
-        - jupyterhub
-        - jupyterlab
-        - sudospawner
-        - jupyterhub-systemdspawner
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | upgrade pip inside the venv (optional)
+  ansible.builtin.pip:
+    name: pip
+    extra_args: '--upgrade'
+    executable: "{{ jupyterhub_pip }}"
+  become: true
+  when: option_upgrade_pip_in_jupyter_venv | bool
 
-  - name: JupyterLab | Check initialized
-    ansible.builtin.shell: test -e  /etc/jupyterlab/jupyterhub_config.py
-    become: yes
-    changed_when: False
-    ignore_errors: true
-    register: config_present
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: JupyterLab | install jupyter stack components
+  # jupyterlab is version-pinned; jupyterhub/sudospawner/systemdspawner
+  # track upstream latest (README version policy)
+  ansible.builtin.pip:
+    name:
+      - jupyterhub
+      - "jupyterlab=={{ jupyterlab_version }}"
+      - sudospawner
+      - jupyterhub-systemdspawner
+    state: latest  # noqa: package-latest — deliberate upstream-tracking for the hub components (README version policy)
+    executable: "{{ jupyterhub_pip }}"
+  become: true
 
-  - name: JupyterLab | Configure
-    ansible.builtin.shell: "{{ jupyterhub_python_base_dir }}/bin/jupyterhub --generate-config"
-    args:
-       chdir: /etc/jupyterlab/
-       creates: /etc/jupyterlab/jupyterhub_config.py
-    when: config_present is failed
-    become: yes
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: JupyterLab | Generate base jupyterhub_config.py
+  ansible.builtin.command: "{{ jupyterhub_python_base_dir }}/bin/jupyterhub --generate-config"
+  args:
+    chdir: /etc/jupyterlab/
+    creates: /etc/jupyterlab/jupyterhub_config.py
+  become: true
 
-  - name: JupyterLab | Patch basic settings /etc/jupyterlab/jupyterhub_config.py
-    ansible.builtin.lineinfile:
-      dest: /etc/jupyterlab/jupyterhub_config.py
-      regexp: "{{ item.regexp }}"
-      line: "{{ item.line }}"
-      insertafter: "{{ item.insertafter | default('EOF') }}"
-    with_items: "{{ jupyterhub_properties | default([]) }}"
-    when: docker_test is not defined
-    become: yes
-    tags:
-      - jupyterlab
+- name: JupyterLab | Patch basic settings /etc/jupyterlab/jupyterhub_config.py
+  ansible.builtin.lineinfile:
+    dest: /etc/jupyterlab/jupyterhub_config.py
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    insertafter: EOF
+  loop: "{{ jupyterhub_properties | default([]) }}"
+  when: docker_test is not defined
+  become: true
 
-  - name: JupyterLab | Template startup (systemd)
-    ansible.builtin.template:
-       src: "{{ role_path }}/templates/jupyterlab.systemd.j2"
-       dest: "/etc/systemd/system/jupyterlab.service"
-       owner: root
-       group: root
-       mode: "u=rwx,g=r,o=r"
-    when: ansible_service_mgr == "systemd"
-    become: yes
-    tags:
-      - jupyterlab
+# jupyterhub's proxy startup health check connects to
+# socket.gethostname() when the hub binds all interfaces. Debian/Alpine map
+# the short hostname to 127.x in /etc/hosts; EL ships only the .localdomain
+# entry, so the name resolves via DNS to the machine's external address,
+# which firewalld rejects -> hub exits with "Server at <hostname>:8000
+# didn't respond". Mirror the Debian convention (no-op where an equivalent
+# mapping already exists).
+- name: JupyterLab | Ensure short hostname resolves to loopback (RedHat)
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    line: "127.0.1.1 {{ ansible_hostname }}"
+    regexp: "^127\\.0\\.1\\.1\\s+{{ ansible_hostname }}\\s*$"
+    state: present
+  when: ansible_os_family == 'RedHat'
+  become: true
 
-  - name: JupyterLab | reload systemd
-    ansible.builtin.command: systemctl daemon-reload
-    when: ansible_service_mgr == "systemd"
-    become: yes
-    tags:
-      - jupyterlab
-      - skip_ansible_lint
+- name: JupyterLab | Template startup (systemd)
+  ansible.builtin.template:
+    src: "{{ role_path }}/templates/jupyterlab.systemd.j2"
+    dest: "/etc/systemd/system/jupyterlab.service"
+    owner: root
+    group: root
+    mode: "0644"
+  when: ansible_service_mgr == 'systemd'
+  become: true
 
-  - name: JupyterLab | Start and Enable Service
-    ansible.builtin.service: name="jupyterlab" enabled="yes" state="started"
-    when: ansible_service_mgr == "systemd"
-    become: yes
-    tags:
-      - jupyterlab
+# Inline daemon-reload + start: in include_role molecule flows notify →
+# handler can fail with "handler not found" on ansible 2.18, so critical
+# sequencing stays here (handlers/main.yml is restart-only boilerplate).
+- name: JupyterLab | Enable + start jupyterlab (systemd)
+  ansible.builtin.systemd:
+    name: jupyterlab
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: ansible_service_mgr == 'systemd'
+  become: true
+
+# OpenRC's start-stop-daemon opens output_log/error_log only AFTER dropping
+# privileges to command_user — user jupyter cannot create files under
+# root-owned /var/log, which kills the daemon pre-exec while the start
+# still reports success. Give the daemon a log dir it owns.
+- name: JupyterLab | Create jupyterlab log dir (OpenRC)
+  ansible.builtin.file:
+    path: /var/log/jupyterlab
+    state: directory
+    mode: "0750"
+    owner: jupyter
+    group: jupyter
+  when: ansible_service_mgr == 'openrc'
+  become: true
+
+- name: JupyterLab | Template OpenRC service (Alpine)
+  ansible.builtin.template:
+    src: "{{ role_path }}/templates/jupyterlab.openrc.j2"
+    dest: /etc/init.d/jupyterlab
+    mode: "0755"
+  when: ansible_service_mgr == 'openrc'
+  become: true
+
+- name: JupyterLab | Enable + start jupyterlab (OpenRC)
+  # ansible.builtin.service re-reports changed on openrc replays (molecule
+  # idempotence gate), so drive rc-update/rc-service directly: status rc 0
+  # = started, 32 = crashed (zap first, exactly what the old service module
+  # did), anything else = stopped; enablement is a no-op once the service
+  # is in the default runlevel.
+  ansible.builtin.shell: |
+    set -o pipefail
+    did=0
+    if rc-update show default 2>/dev/null | grep -qw jupyterlab; then
+      :
+    else
+      rc-update add jupyterlab default || exit 1
+      did=1
+    fi
+    st=$(rc-service jupyterlab status >/dev/null 2>&1; echo $?)
+    if [ "$st" != 0 ]; then
+      [ "$st" = 32 ] && rc-service jupyterlab zap >/dev/null 2>&1
+      rc-service jupyterlab start
+      did=1
+    fi
+    if [ "$did" -eq 1 ]; then
+      echo __changed__
+    fi
+  register: jupyterlab_openrc
+  changed_when: "'__changed__' in jupyterlab_openrc.stdout"
+  when: ansible_service_mgr == 'openrc'
+  become: true
