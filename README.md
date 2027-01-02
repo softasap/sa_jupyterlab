@@ -120,10 +120,10 @@ Drops are deliberate and documented (nothing eliminated silently):
   dependency init (`init_galaxy.sh` + `requirements.yml`); the dead
   `.projmodules`/`init.sh` submodule flow, the Python 2 bootstrap and the
   vendored `box-example/roles` clone are gone.
-- **`option_install_python2` knob dropped** — dead in the legacy role
-  (declared in defaults, never read by any task; Python 2 is EOL since
-  2020). Python runtime selection is `jupyterhub_python` (virtualenv /
-  default / python3), as described above.
+
+### From 0.2.0
+
+- `option_install_python2` — removed. Never read by any task and Python 2 is EOL; Python runtime selection is `jupyterhub_python` (virtualenv / default / python3).
 
 ## Testing
 
